@@ -488,3 +488,97 @@ html, body {
 .modal-box .primary-btn {
   margin-top: 4px;
 }
+
+/* review panel */
+.review-header h2 {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+
+.review-sub {
+  margin: 0 0 16px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.review-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.review-item {
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  padding: 14px;
+  background: var(--bg-elevated);
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
+.review-item.resolved {
+  opacity: 0;
+  transform: scale(0.98);
+}
+
+.review-item-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.review-item-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.review-item-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.review-item-reason {
+  font-size: 12px;
+  color: var(--warn);
+  margin: 2px 0 10px;
+}
+
+.review-item-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.review-item-controls audio {
+  height: 32px;
+  flex: 1;
+  min-width: 200px;
+}
+
+.review-approve-btn,
+.review-reject-btn {
+  appearance: none;
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  background: var(--bg-elevated);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.review-approve-btn { color: var(--ok); }
+.review-approve-btn:hover { border-color: var(--ok); background: rgba(52, 211, 153, 0.1); }
+.review-reject-btn { color: var(--danger); }
+.review-reject-btn:hover { border-color: var(--danger); background: rgba(248, 113, 113, 0.1); }
+
+.review-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+}

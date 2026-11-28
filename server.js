@@ -701,7 +701,7 @@ function applyMetadataAndCover (mp3Path, coverPath, meta) {
 function publicJob (job) {
   return {
     id: job.id,
-    status: job.status, // running | ready | error
+    status: job.status, // running | review | ready | error
     total: job.total,
     done: job.done,
     downloaded: job.destDir ? job.savedPaths.length : job.mp3s.length,
@@ -709,7 +709,8 @@ function publicJob (job) {
     failures: job.failures.slice(0, 20),
     error: job.error,
     paused: !!job.paused,
-    savedTo: job.destDir || null
+    savedTo: job.destDir || null,
+    pendingReview: job.pendingReview ? job.pendingReview.length : 0
   }
 }
 
@@ -747,6 +748,87 @@ app.post('/jobs/:id/resume', (req, res) => {
   if (!job) return res.status(404).json({ error: 'Unknown job' })
   job.paused = false
   res.json({ ok: true })
+})
+
+// ---- Audio review (tracks that failed verification) ---------------------
+// A job can land in status "review" with one or more tracks held back:
+// list them, let the user play each one back, and let them approve or
+// reject each individually before the job is allowed to finish.
+app.get('/jobs/:id/review', (req, res) => {
+  const job = jobs.get(req.params.id)
+  if (!job) return res.status(404).json({ error: 'Unknown job' })
+  res.json({
+    items: job.pendingReview.map((item) => ({
+      file: item.file,
+      title: item.title,
+      artist: item.artist,
+      album: item.album,
+      reason: item.reason,
+      audioUrl: `/jobs/${encodeURIComponent(job.id)}/review-audio/${encodeURIComponent(item.file)}`
+    }))
+  })
+})
+
+// streams the held MP3 so the page can play it with a plain <audio> tag —
+// express's sendFile handles Range requests on its own, so scrubbing works
+app.get('/jobs/:id/review-audio/:file', (req, res) => {
+  const job = jobs.get(req.params.id)
+  if (!job) return res.status(404).end()
+  const item = job.pendingReview.find((i) => i.file === req.params.file)
+  if (!item) return res.status(404).end()
+  res.sendFile(item.path, (err) => {
+    if (err && !res.headersSent) res.status(404).end()
+  })
+})
+
+app.post('/jobs/:id/review/:file/decide', async (req, res) => {
+  const job = jobs.get(req.params.id)
+  if (!job) return res.status(404).json({ error: 'Unknown job' })
+
+  const idx = job.pendingReview.findIndex((i) => i.file === req.params.file)
+  if (idx === -1) return res.status(404).json({ error: 'Unknown review item' })
+
+  const [item] = job.pendingReview.splice(idx, 1)
+  const approved = !!(req.body && req.body.approved)
+
+  try {
+    if (approved) {
+      job.artistByFile[item.file] = item.artist
+      job.albumByFile[item.file] = item.album
+      if (job.destDir) {
+        const savedPath = await saveTrackToDestDir(job.destDir, item.path, item.artist, item.album)
+        job.savedPaths.push(savedPath)
+      }
+      console.log('Review approved:', item.file)
+    } else {
+      await fs.promises.rm(item.path, { force: true })
+      job.failures.push(`${item.title} ${item.artist} — rejected during review (${item.reason})`)
+      console.log('Review rejected:', item.file)
+    }
+  } catch (err) {
+    return res.status(500).json({ error: err.message || String(err) })
+  }
+
+  res.json({ ok: true, remaining: job.pendingReview.length })
+})
+
+// Once every held track has an approve/reject decision, this resumes the
+// normal completion flow (ZIP it up, or confirm the destination-folder save)
+app.post('/jobs/:id/finish-review', (req, res) => {
+  const job = jobs.get(req.params.id)
+  if (!job) return res.status(404).json({ error: 'Unknown job' })
+  if (job.status !== 'review') {
+    return res.status(400).json({ error: 'This job is not waiting on review.' })
+  }
+  if (job.pendingReview.length) {
+    return res.status(400).json({
+      error: `${job.pendingReview.length} track(s) still need a decision before finishing.`
+    })
+  }
+
+  job.status = 'running'
+  res.json({ ok: true })
+  finishJob(job, job.total).catch((err) => failJob(job, 'Unexpected error: ' + (err.message || err)))
 })
 
 // Start a job: parse the CSV, kick off the downloads, return the job id
@@ -789,7 +871,8 @@ app.post('/upload', upload.single('csv'), (req, res) => {
         expiry: null,
         paused: false,
         destDir: (req.body.destDir || '').trim() || null,
-        savedPaths: [] // only used when destDir is set — files saved so far
+        savedPaths: [], // only used when destDir is set — files saved so far
+        pendingReview: [] // tracks held for the user to play & approve/reject
       }
       jobs.set(job.id, job)
       fs.mkdirSync(job.tempFolder)
@@ -990,10 +1073,7 @@ async function runJob (job, songs, userQuality) {
       }
 
       if (verifyResult.verified === false) {
-        failures.push(
-          `${query} — ⚠ possible wrong audio (${(verifyResult.errRate * 100).toFixed(0)}% ` +
-            'different from the official preview) — please double-check this one'
-        )
+        console.log(`Held for review: ${query} (${(verifyResult.errRate * 100).toFixed(0)}% different from the official preview)`)
       }
 
       // 2) fetch nice square album art (movie/album style)
@@ -1020,6 +1100,22 @@ async function runJob (job, songs, userQuality) {
         tempFolder,
         fileBase
       )
+
+      if (verifyResult.verified === false) {
+        // held, not finalized — the user has to play it back and
+        // approve/reject it before it's allowed into the ZIP / destination
+        // folder; it stays in the temp folder either way for now
+        job.pendingReview.push({
+          file: path.basename(finalPath),
+          path: path.resolve(finalPath),
+          title,
+          artist,
+          album,
+          reason: `${(verifyResult.errRate * 100).toFixed(0)}% different from the official preview`
+        })
+        continue
+      }
+
       job.artistByFile[path.basename(finalPath)] = artist
       job.albumByFile[path.basename(finalPath)] = album
 
@@ -1036,6 +1132,15 @@ async function runJob (job, songs, userQuality) {
     } finally {
       job.done++
     }
+  }
+
+  if (job.pendingReview.length) {
+    // one or more tracks failed audio verification — hold the whole job
+    // here until the user plays them back and approves/rejects each one;
+    // POST /jobs/:id/finish-review resumes finishJob() once the list is clear
+    job.status = 'review'
+    console.log(`${job.pendingReview.length} track(s) need review before this job can finish`)
+    return
   }
 
   await finishJob(job, songs.length)
@@ -1182,7 +1287,8 @@ app.post('/direct-download', (req, res) => {
     expiry: null,
     paused: false,
     destDir: (destDir || '').trim() || null,
-    savedPaths: []
+    savedPaths: [],
+    pendingReview: [] // direct downloads skip verification, so this stays empty
   }
   jobs.set(job.id, job)
   fs.mkdirSync(job.tempFolder)

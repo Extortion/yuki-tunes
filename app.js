@@ -97,6 +97,12 @@
   const resultSummary = document.getElementById("resultSummary");
   const logBox = document.getElementById("logBox");
 
+  // -- review panel --
+  const reviewCard = document.getElementById("reviewCard");
+  const reviewList = document.getElementById("reviewList");
+  const reviewRemaining = document.getElementById("reviewRemaining");
+  const finishReviewBtn = document.getElementById("finishReviewBtn");
+
   // -- credits modal --
   const creditsLink = document.getElementById("creditsLink");
   const creditsModal = document.getElementById("creditsModal");
@@ -224,6 +230,16 @@
     const verb = job.savedTo ? "saved" : "ready";
     progressSub.textContent = `${job.downloaded} track${job.downloaded === 1 ? "" : "s"} ${verb} so far`;
 
+    if (job.status === "review") {
+      clearInterval(progressTimer);
+      progressTimer = null;
+      pauseBtn.classList.add("hidden");
+      resumeBtn.classList.add("hidden");
+      progressCard.classList.add("hidden");
+      enterReview(jobId);
+      return;
+    }
+
     if (job.status === "running") {
       if (!job.paused) {
         pauseBtn.classList.remove("hidden");
@@ -266,6 +282,7 @@
   function beginTracking(jobId, stageLabel, subLabel) {
     logBox.innerHTML = "";
     resultCard.classList.add("hidden");
+    reviewCard.classList.add("hidden");
     progressCard.classList.remove("hidden");
     setProgress(0, 0, stageLabel);
     progressSub.textContent = subLabel;
@@ -273,6 +290,108 @@
     currentJobId = jobId;
     progressTimer = setInterval(() => pollJob(jobId), 1000);
   }
+
+  // --- Review panel: play back + approve/reject flagged tracks ---
+  async function enterReview(jobId) {
+    reviewList.innerHTML = "";
+    finishReviewBtn.disabled = true;
+    reviewCard.classList.remove("hidden");
+
+    let body;
+    try {
+      const res = await fetch(`/jobs/${encodeURIComponent(jobId)}/review`);
+      body = await res.json();
+    } catch (e) {
+      logLine("Could not load the review list. Try again.", "warn");
+      return;
+    }
+
+    const items = body.items || [];
+    reviewRemaining.textContent = `${items.length} track${items.length === 1 ? "" : "s"} need a decision`;
+    finishReviewBtn.disabled = items.length > 0;
+
+    items.forEach((item) => renderReviewItem(jobId, item));
+
+    if (!items.length) {
+      reviewRemaining.textContent = "Nothing to review";
+    }
+  }
+
+  function renderReviewItem(jobId, item) {
+    const div = document.createElement("div");
+    div.className = "review-item";
+    div.dataset.file = item.file;
+    div.innerHTML = `
+      <div class="review-item-head">
+        <span class="review-item-title">${escapeHtml(item.title)}</span>
+        <span class="review-item-meta">${escapeHtml(item.artist)}${item.album ? " — " + escapeHtml(item.album) : ""}</span>
+      </div>
+      <p class="review-item-reason">⚠ ${escapeHtml(item.reason)}</p>
+      <div class="review-item-controls">
+        <audio controls preload="none" src="${item.audioUrl}"></audio>
+        <button class="review-approve-btn" type="button">Approve</button>
+        <button class="review-reject-btn" type="button">Reject</button>
+      </div>
+    `;
+
+    const resolve = async (approved) => {
+      div.querySelectorAll("button").forEach((b) => (b.disabled = true));
+      try {
+        const res = await fetch(
+          `/jobs/${encodeURIComponent(jobId)}/review/${encodeURIComponent(item.file)}/decide`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ approved }),
+          }
+        );
+        const out = await res.json();
+        if (!res.ok) throw new Error(out?.error || "Server error.");
+
+        div.classList.add("resolved");
+        setTimeout(() => div.remove(), 260);
+        reviewRemaining.textContent = out.remaining
+          ? `${out.remaining} track${out.remaining === 1 ? "" : "s"} need a decision`
+          : "All reviewed — ready to finish";
+        finishReviewBtn.disabled = out.remaining > 0;
+      } catch (e) {
+        logLine(`Could not record that decision: ${e.message}`, "warn");
+        div.querySelectorAll("button").forEach((b) => (b.disabled = false));
+      }
+    };
+
+    div.querySelector(".review-approve-btn").addEventListener("click", () => resolve(true));
+    div.querySelector(".review-reject-btn").addEventListener("click", () => resolve(false));
+    reviewList.appendChild(div);
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
+  }
+
+  finishReviewBtn.addEventListener("click", async () => {
+    if (!currentJobId) return;
+    finishReviewBtn.disabled = true;
+
+    let body;
+    try {
+      const res = await fetch(`/jobs/${encodeURIComponent(currentJobId)}/finish-review`, { method: "POST" });
+      body = await res.json();
+      if (!res.ok) throw new Error(body?.error || "Server error.");
+    } catch (e) {
+      logLine(`Could not finish the job: ${e.message}`, "warn");
+      finishReviewBtn.disabled = false;
+      return;
+    }
+
+    reviewCard.classList.add("hidden");
+    progressCard.classList.remove("hidden");
+    setProgress(0, 0, "Finishing…");
+    progressSub.textContent = "Wrapping up the approved tracks…";
+    progressTimer = setInterval(() => pollJob(currentJobId), 1000);
+  });
 
   // --- Tab 1: CSV upload ---
   async function startConversion() {
@@ -289,6 +408,7 @@
 
     logBox.innerHTML = "";
     resultCard.classList.add("hidden");
+    reviewCard.classList.add("hidden");
     progressCard.classList.remove("hidden");
     setProgress(0, 0, "Uploading…");
     progressSub.textContent = "Reading your CSV…";
