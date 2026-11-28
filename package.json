@@ -1,15 +1,20 @@
 {
-  "name": "zipify-tunes",
+  "name": "yuki-tunes",
   "version": "1.0.0",
-  "description": "Convert any playlist CSVs into MP3 files with metadata.",
+  "description": "Convert any playlist CSVs into MP3 files with metadata. Originally forked from ZipifyTunes by Akhilesh Thite.",
   "license": "MIT",
-  "author": "Akhilesh Thite",
+  "author": "Yuki",
   "repository": {
     "type": "git",
     "url": "https://github.com/akhileshthite/zipify-tunes.git"
   },
   "type": "commonjs",
-  "main": "server.js",
+  "main": "main.js",
+  "scripts": {
+    "start": "node server.js",
+    "electron": "electron .",
+    "dist": "electron-builder --win nsis"
+  },
   "dependencies": {
     "archiver": "^7.0.1",
     "csv-parser": "^3.2.0",
@@ -17,5 +22,48 @@
     "multer": "^2.0.2",
     "youtube-dl-exec": "^3.0.27",
     "yt-search": "^2.13.1"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.yukitunes.app",
+    "productName": "Yuki Tunes",
+    "asar": false,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "server.js",
+      "index.html",
+      "style.css",
+      "app.js",
+      "renderer/**/*",
+      "build/icon.png",
+      "bin/**/*",
+      "node_modules/**/*",
+      "!node_modules/electron/**",
+      "!node_modules/electron-builder/**",
+      "!mp3s_*/**",
+      "!uploads/**"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
   }
 }

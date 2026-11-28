@@ -9,10 +9,46 @@ const path = require('path')
 const { spawn } = require('child_process')
 
 const app = express()
-const upload = multer({ dest: 'uploads/' })
 
-// serve index.html + assets
-app.use(express.static('.'))
+// Use the ffmpeg binary bundled in bin/ (so the packaged desktop app needs
+// nothing installed on the user's machine); fall back to whatever "ffmpeg"
+// resolves to on PATH for local/dev use on other platforms or if the
+// bundled binary is missing.
+const BUNDLED_FFMPEG = path.join(__dirname, 'bin', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg')
+const FFMPEG_PATH = fs.existsSync(BUNDLED_FFMPEG) ? BUNDLED_FFMPEG : 'ffmpeg'
+
+// Where uploads/ and the per-job mp3s_* temp folders live. When running
+// standalone (`node server.js`) this is just the project folder, same as
+// before. The Electron desktop build points this at a writable per-user
+// data folder instead, since the installed app's own directory usually
+// isn't writable (e.g. Program Files) — and keeps it separate from where
+// the static UI assets are served from (see express.static below).
+const WORK_DIR = process.env.YUKI_WORK_DIR || '.'
+if (WORK_DIR !== '.') fs.mkdirSync(WORK_DIR, { recursive: true })
+
+const upload = multer({ dest: path.join(WORK_DIR, 'uploads/') })
+
+// Track every spawned ffmpeg/yt-dlp child process so the app (packaged as
+// an Electron desktop app) can kill them all on quit instead of leaving
+// orphaned processes running in the background after the window closes.
+const activeChildren = new Set()
+function trackChild (child) {
+  activeChildren.add(child)
+  child.once('exit', () => activeChildren.delete(child))
+  child.once('error', () => activeChildren.delete(child))
+  return child
+}
+function killAllChildren () {
+  for (const child of activeChildren) {
+    try { child.kill('SIGKILL') } catch (err) { /* already gone */ }
+  }
+  activeChildren.clear()
+}
+
+// serve index.html + assets from this file's own directory — independent
+// of WORK_DIR / cwd, so it works the same whether run standalone or packaged
+app.use(express.static(__dirname))
+app.use(express.json())
 
 // In-memory jobs (single-user / local use). The upload request returns a job
 // id straight away; the page polls it and, once the tracks are ready, the
@@ -23,9 +59,9 @@ const jobs = new Map()
 const JOB_TTL_MS = 30 * 60 * 1000
 
 // leftovers from a crashed or killed run
-for (const entry of fs.readdirSync('.')) {
+for (const entry of fs.readdirSync(WORK_DIR)) {
   if (/^mp3s_\d+$/.test(entry)) {
-    fs.rmSync(entry, { recursive: true, force: true })
+    fs.rmSync(path.join(WORK_DIR, entry), { recursive: true, force: true })
   }
 }
 
@@ -37,7 +73,7 @@ const ytDlpPath = youtubedl.constants.YOUTUBE_DL_PATH
 
 function updateYtDlp () {
   return new Promise((resolve) => {
-    const proc = spawn(ytDlpPath, ['-U'])
+    const proc = trackChild(spawn(ytDlpPath, ['-U']))
     let out = ''
 
     proc.stdout.on('data', (d) => (out += d.toString()))
@@ -86,6 +122,39 @@ function makeFileBaseFromTitle (title) {
     .trim()
 }
 
+// Collapse a multi-artist credit down to just the primary artist, e.g.
+// "50 Cent ft. Chris Brown" or "50 Cent, Mobb Deep" both become "50 Cent" —
+// keeps the folder tree from splintering into one folder per collaboration
+// instead of one per actual artist. Only splits on clear "this is a
+// collaborator" separators (comma/feat./ft./featuring) — deliberately NOT
+// "&"/"x"/"+" since those are often genuinely part of a band's name
+// (Florence + the Machine, Earth, Wind & Fire, Simon & Garfunkel).
+function getMainArtist (artist) {
+  const first = String(artist || '')
+    .split(/\s*,\s*|\s+(?:feat\.?|ft\.?|featuring)\s+/i)[0]
+  return first.trim()
+}
+
+// turn a name into a safe folder name WITH SPACES (no slashes etc), also
+// trimming the trailing dots/spaces Windows folders can't end with; an
+// empty/unusable result falls back to the given default folder name.
+function makeSafeFolderName (name, fallback) {
+  const cleaned = String(name || '')
+    .replace(/[\/\\?%*:|"<>]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/, '')
+  return cleaned || fallback
+}
+
+function makeArtistFolderName (artist) {
+  return makeSafeFolderName(getMainArtist(artist), 'Various Artists')
+}
+
+function makeAlbumFolderName (album) {
+  return makeSafeFolderName(album, 'Unknown Album')
+}
+
 // move the finished MP3 to "<title>.mp3", adding " (2)", " (3)"… on collisions
 async function renameToUniqueTitle (mp3Path, tempFolder, fileBase) {
   let candidate = path.join(tempFolder, `${fileBase}.mp3`)
@@ -97,6 +166,28 @@ async function renameToUniqueTitle (mp3Path, tempFolder, fileBase) {
   }
 
   await fs.promises.rename(mp3Path, candidate)
+  return candidate
+}
+
+// Move a finished track straight into the user's chosen destination folder
+// instead of collecting it in the temp folder for a ZIP, organized as
+// <Main Artist>/<Album>/<Title>.mp3 (or <Main Artist>/Unknown Album/... if
+// the track has no album). Collision-safe the same way renameToUniqueTitle
+// is, since re-running into the same folder over time is expected.
+async function saveTrackToDestDir (destDir, finalPath, artist, album) {
+  const dir = path.join(destDir, makeArtistFolderName(artist), makeAlbumFolderName(album))
+  await fs.promises.mkdir(dir, { recursive: true })
+
+  const ext = path.extname(finalPath)
+  const base = path.basename(finalPath, ext)
+  let candidate = path.join(dir, `${base}${ext}`)
+  let n = 2
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(dir, `${base} (${n})${ext}`)
+    n++
+  }
+
+  await fs.promises.rename(finalPath, candidate)
   return candidate
 }
 
@@ -132,9 +223,19 @@ const ESTIMATED_BYTES_PER_TRACK = 10 * 1024 * 1024
 const PEAK_COPIES = 2
 
 // strip case and separators so "Album Date", "album_date" and "albumdate"
-// all collapse to the same key (also drops any BOM left on the first header)
+// all collapse to the same key (also drops any BOM left on the first header).
+// Also drop a trailing "(s)" plural marker — Exportify (the most common
+// Spotify-playlist-to-CSV tool) and similar exporters name their columns
+// "Artist Name(s)", "Album Artist Name(s)", "Artist URI(s)", etc. Without
+// this, "Artist Name(s)" normalized to "artistnames", which never matched
+// the "Artist Name" candidate, so every row's artist came back empty, every
+// row got skipped as "no title/artist", and the whole job failed with
+// "No songs could be downloaded" — i.e. the exact empty-zip/skipped-job bug.
 function normalizeKey (key) {
-  return String(key).toLowerCase().replace(/[^a-z0-9]/g, '')
+  return String(key)
+    .toLowerCase()
+    .replace(/\(s\)/g, '')
+    .replace(/[^a-z0-9]/g, '')
 }
 
 // helper: get first non-empty field from a list of possible column names
@@ -211,6 +312,33 @@ function getGenre (row) {
   ])
 }
 
+// Some playlist exports — especially tools that dump a YouTube playlist
+// straight to CSV — have no separate artist column at all: the raw video
+// title ends up in the title/track-name field as "Artist - Song Name" with
+// the artist column left blank. Recovering it from that pattern (instead of
+// just skipping the row for "no artist") is the difference between a whole
+// large playlist failing outright and most of it actually downloading.
+function splitTitleIntoArtistAndTitle (raw) {
+  const m = String(raw).match(/^(.+?)\s*[-–—]\s*(.+)$/)
+  if (!m) return null
+  const artist = m[1].trim()
+  const title = m[2].trim()
+  if (!artist || !title) return null
+  return { artist, title }
+}
+
+// strip the "marketing" tags YouTube video titles carry that don't belong
+// in a clean filename or ID3 title, e.g. "(Official Video)",
+// "[Official Music Video]", "(Lyrics)", or a trailing bare "Lyrics"
+function cleanVideoTitleTags (title) {
+  return String(title)
+    .replace(/[([]\s*official\s*(music\s*)?(video|audio)\s*[)\]]/gi, '')
+    .replace(/[([]\s*lyrics?(\s*video)?\s*[)\]]/gi, '')
+    .replace(/\s+lyrics?\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 // 1) Download MP3 audio only (no metadata, no thumbnail)
 function downloadMP3 (url, outputTemplate, userQuality) {
   const audioQuality = normalizeQuality(userQuality)
@@ -220,7 +348,10 @@ function downloadMP3 (url, outputTemplate, userQuality) {
     audioFormat: 'mp3', // --audio-format mp3
     audioQuality, // --audio-quality (0-10 or "128K" etc)
     noPlaylist: true, // --no-playlist
-    output: outputTemplate // -o "<folder>/<file>.%(ext)s"
+    output: outputTemplate, // -o "<folder>/<file>.%(ext)s"
+    // yt-dlp shells out to ffmpeg itself for the actual audio extraction —
+    // point it at our bundled copy so it doesn't need one on the system PATH
+    ffmpegLocation: FFMPEG_PATH
     // NOTE: no embedThumbnail / addMetadata here
   })
 }
@@ -287,13 +418,13 @@ async function downloadTo (url, filePath) {
 // centre-crop an image to a square and resize to 600x600
 function squareCrop (inputPath, outputPath) {
   return new Promise((resolve, reject) => {
-    const ff = spawn('ffmpeg', [
+    const ff = trackChild(spawn(FFMPEG_PATH, [
       '-y',
       '-v', 'error',
       '-i', inputPath,
       '-vf', 'crop=min(iw\\,ih):min(iw\\,ih),scale=600:600',
       outputPath
-    ])
+    ]))
     ff.on('close', (code) =>
       code === 0 ? resolve() : reject(new Error('ffmpeg crop exited ' + code))
     )
@@ -301,54 +432,174 @@ function squareCrop (inputPath, outputPath) {
   })
 }
 
-// 2) Fetch square album art: iTunes first (real cover), YouTube thumbnail as
-// a fallback (usually the cover on a blurred background for "Topic" uploads,
-// otherwise a frame from the video)
-async function fetchAlbumArt ({ title, artist, album, video }, tempFolder, fileBase) {
-  const coverPath = `${tempFolder}/${fileBase}_cover.jpg`
+// 2) Find the iTunes entry for this track, if any — used both for verified
+// album art and (new) for audio verification via its 30s preview clip.
+async function findItunesMatch ({ title, artist, album }) {
   const artists = splitArtists(artist)
+  const terms = [
+    `${title} ${artists[0] || ''}`.trim(),
+    album ? `${title} ${album}` : null,
+    title
+  ].filter(Boolean)
 
   try {
-    // iTunes can't cope with the full comma-joined artist list, so search a
-    // few narrower ways and take the first result that verifiably matches
-    const terms = [
-      `${title} ${artists[0] || ''}`.trim(),
-      album ? `${title} ${album}` : null,
-      title
-    ].filter(Boolean)
-
     for (const term of terms) {
       const results = await searchItunes(term)
       const hit = results.find((r) => itunesResultMatches(r, title, artists, album))
-      if (!hit || !hit.artworkUrl100) continue
+      if (hit) return hit
+    }
+    return null
+  } catch (err) {
+    // iTunes is a nice-to-have (cover art + audio verification), not a
+    // requirement — a network blip here must not fail the whole track
+    console.log('iTunes lookup failed (continuing unverified):', err.message || err)
+    return null
+  }
+}
 
+// Download+crop whichever of the given candidate thumbnail URLs works
+// first. Shared by fetchAlbumArt (YouTube-search fallback) and the direct
+// downloader (its only source of cover art, since it skips iTunes entirely).
+async function fetchThumbnailCover (thumbUrls, tempFolder, fileBase) {
+  const coverPath = `${tempFolder}/${fileBase}_cover.jpg`
+  const rawPath = `${tempFolder}/${fileBase}_thumb.jpg`
+
+  for (const url of thumbUrls.filter(Boolean)) {
+    if (!(await downloadTo(url, rawPath))) continue
+    await squareCrop(rawPath, coverPath)
+    await fs.promises.rm(rawPath, { force: true })
+    return coverPath
+  }
+  return null
+}
+
+async function fetchAlbumArt (itunesHit, video, tempFolder, fileBase) {
+  // Fetch square album art: the verified iTunes hit's artwork if we have
+  // one, otherwise the YouTube thumbnail (centre-cropped) as a fallback.
+  const coverPath = `${tempFolder}/${fileBase}_cover.jpg`
+
+  try {
+    if (itunesHit && itunesHit.artworkUrl100) {
       // artworkUrl100 is 100x100; the same path serves larger squares
-      const artUrl = hit.artworkUrl100.replace(/100x100bb\.jpg$/, '600x600bb.jpg')
+      const artUrl = itunesHit.artworkUrl100.replace(/100x100bb\.jpg$/, '600x600bb.jpg')
       if (await downloadTo(artUrl, coverPath)) return coverPath
     }
 
-    console.log(`No iTunes match for "${title}", using the YouTube thumbnail`)
-
     if (!video) return null
 
-    const rawPath = `${tempFolder}/${fileBase}_thumb.jpg`
-    const thumbUrls = [
-      `https://i.ytimg.com/vi/${video.videoId}/maxresdefault.jpg`,
-      video.image,
-      video.thumbnail
-    ].filter(Boolean)
-
-    for (const url of thumbUrls) {
-      if (!(await downloadTo(url, rawPath))) continue
-      await squareCrop(rawPath, coverPath)
-      await fs.promises.rm(rawPath, { force: true })
-      return coverPath
-    }
-
-    return null
+    return await fetchThumbnailCover(
+      [
+        `https://i.ytimg.com/vi/${video.videoId}/maxresdefault.jpg`,
+        video.image,
+        video.thumbnail
+      ],
+      tempFolder,
+      fileBase
+    )
   } catch (err) {
     console.log('Error fetching album art:', err.message || err)
     return null
+  }
+}
+
+// ---- Audio verification -------------------------------------------------
+// yt-search's top hit can be a wrong video with a similar title (a cover, a
+// reaction, a sped-up edit, a completely unrelated upload). Rather than find
+// that out by ear after the ZIP ships, fingerprint the downloaded audio with
+// ffmpeg's built-in chromaprint muxer and compare it against the official
+// iTunes 30-second preview of the same track — a real, independently-sourced
+// reference clip we already have access to via the iTunes Search API.
+
+// Pull a chromaprint fingerprint (array of 32-bit ints, ~1 per 128ms) out of
+// an audio file. `maxSeconds` caps how much of a long file we bother reading.
+function fingerprintAudio (filePath, maxSeconds) {
+  return new Promise((resolve) => {
+    const fpPath = `${filePath}.fp`
+    const args = ['-y', '-v', 'error', '-i', filePath]
+    if (maxSeconds) args.push('-t', String(maxSeconds))
+    args.push('-f', 'chromaprint', '-fp_format', 'raw', fpPath)
+
+    const ff = trackChild(spawn(FFMPEG_PATH, args))
+    ff.on('close', (code) => {
+      if (code !== 0) return resolve(null)
+      fs.readFile(fpPath, (err, buf) => {
+        fs.unlink(fpPath, () => {})
+        if (err || !buf || buf.length < 4) return resolve(null)
+        const n = Math.floor(buf.length / 4)
+        const arr = new Int32Array(n)
+        for (let i = 0; i < n; i++) arr[i] = buf.readInt32LE(i * 4)
+        resolve(arr)
+      })
+    })
+    ff.on('error', () => resolve(null))
+  })
+}
+
+function popcount32 (x) {
+  x = x - ((x >>> 1) & 0x55555555)
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333)
+  x = (x + (x >>> 4)) & 0x0f0f0f0f
+  return (x * 0x01010101) >>> 24
+}
+
+// Brute-force the best alignment between two fingerprint arrays (they come
+// from different sources, so there's no shared timestamp to rely on): slide
+// one across the other and keep the lowest average bit-error-rate seen over
+// a meaningful overlap. The same recording from two different sources lands
+// around 5-15% error; two different songs land around 40-50% (chance level
+// for a 32-bit fingerprint) — the separation is wide and reliable in
+// practice (measured against real downloads while building this).
+function compareFingerprints (a, b) {
+  if (!a || !b || !a.length || !b.length) return null
+  const minOverlap = Math.floor(Math.min(a.length, b.length) * 0.6)
+  if (minOverlap < 10) return null // too short to say anything meaningful
+  const maxShift = Math.max(a.length, b.length)
+  let best = null
+  for (let shift = -maxShift; shift <= maxShift; shift++) {
+    let bits = 0
+    let count = 0
+    for (let i = 0; i < a.length; i++) {
+      const j = i + shift
+      if (j < 0 || j >= b.length) continue
+      bits += popcount32(a[i] ^ b[j])
+      count++
+    }
+    if (count < minOverlap) continue
+    const errRate = bits / (count * 32)
+    if (!best || errRate < best.errRate) best = { shift, errRate, overlap: count }
+  }
+  return best
+}
+
+// a bit-error-rate below this is confidently "same recording"; above it the
+// two clips are essentially uncorrelated
+const FINGERPRINT_MATCH_THRESHOLD = 0.25
+
+// Returns true (verified match), false (verified MISMATCH — confidently the
+// wrong audio), or null (couldn't check either way: no iTunes preview to
+// compare against, or a fingerprinting step failed — not a strike against
+// the track, just "unverified").
+async function verifyAudioMatch (mp3Path, previewUrl, tempFolder, fileBase) {
+  if (!previewUrl) return { verified: null, errRate: null }
+  const previewPath = `${tempFolder}/${fileBase}_preview.m4a`
+  try {
+    if (!(await downloadTo(previewUrl, previewPath))) return { verified: null, errRate: null }
+
+    const [previewFp, trackFp] = await Promise.all([
+      fingerprintAudio(previewPath, null),
+      fingerprintAudio(mp3Path, 90)
+    ])
+    if (!previewFp || !trackFp) return { verified: null, errRate: null }
+
+    const match = compareFingerprints(previewFp, trackFp)
+    if (!match) return { verified: null, errRate: null }
+
+    return { verified: match.errRate <= FINGERPRINT_MATCH_THRESHOLD, errRate: match.errRate }
+  } catch (err) {
+    console.log('Audio verification error (treating as unverified):', err.message || err)
+    return { verified: null, errRate: null }
+  } finally {
+    await fs.promises.rm(previewPath, { force: true })
   }
 }
 
@@ -407,7 +658,7 @@ function applyMetadataAndCover (mp3Path, coverPath, meta) {
     // OUTPUT
     args.push(tempOut)
 
-    const ff = spawn('ffmpeg', args)
+    const ff = trackChild(spawn(FFMPEG_PATH, args))
 
     ff.stderr.on('data', (d) => {
       // ffmpeg logs – useful for debugging
@@ -453,10 +704,12 @@ function publicJob (job) {
     status: job.status, // running | ready | error
     total: job.total,
     done: job.done,
-    downloaded: job.mp3s.length,
+    downloaded: job.destDir ? job.savedPaths.length : job.mp3s.length,
     zipBytes: job.zipBytes,
     failures: job.failures.slice(0, 20),
-    error: job.error
+    error: job.error,
+    paused: !!job.paused,
+    savedTo: job.destDir || null
   }
 }
 
@@ -478,6 +731,22 @@ app.get('/progress', (req, res) => {
   const job = jobs.get(req.query.job)
   if (!job) return res.status(404).json({ error: 'Unknown job' })
   res.json(publicJob(job))
+})
+
+// Pause / resume a running job. Pausing takes effect between tracks (not
+// mid-download) so we never have to kill a yt-dlp/ffmpeg process awkwardly.
+app.post('/jobs/:id/pause', (req, res) => {
+  const job = jobs.get(req.params.id)
+  if (!job) return res.status(404).json({ error: 'Unknown job' })
+  job.paused = true
+  res.json({ ok: true })
+})
+
+app.post('/jobs/:id/resume', (req, res) => {
+  const job = jobs.get(req.params.id)
+  if (!job) return res.status(404).json({ error: 'Unknown job' })
+  job.paused = false
+  res.json({ ok: true })
 })
 
 // Start a job: parse the CSV, kick off the downloads, return the job id
@@ -511,11 +780,16 @@ app.post('/upload', upload.single('csv'), (req, res) => {
         total: songs.length,
         done: 0,
         mp3s: [],
+        artistByFile: {}, // filename -> artist, used to group the ZIP by artist folder
+        albumByFile: {}, // filename -> album, used for the album sub-folder
         zipBytes: 0,
         failures: [],
         error: null,
-        tempFolder: 'mp3s_' + Date.now(),
-        expiry: null
+        tempFolder: path.join(WORK_DIR, 'mp3s_' + Date.now()),
+        expiry: null,
+        paused: false,
+        destDir: (req.body.destDir || '').trim() || null,
+        savedPaths: [] // only used when destDir is set — files saved so far
       }
       jobs.set(job.id, job)
       fs.mkdirSync(job.tempFolder)
@@ -537,7 +811,7 @@ async function runJob (job, songs, userQuality) {
   // Bail out now rather than downloading for minutes and handing back a ZIP
   // the browser has no room to save.
   const needed = songs.length * ESTIMATED_BYTES_PER_TRACK * PEAK_COPIES
-  const freeBefore = await freeSpace('.')
+  const freeBefore = await freeSpace(WORK_DIR)
 
   if (freeBefore < needed) {
     failJob(
@@ -554,10 +828,17 @@ async function runJob (job, songs, userQuality) {
 
   for (const s of songs) {
     trackNumber++
+
+    // paused between tracks (not mid-download) — simple, and avoids killing
+    // a yt-dlp/ffmpeg process awkwardly mid-flight
+    while (job.paused) {
+      await new Promise((r) => setTimeout(r, 500))
+    }
+
     try {
       // UNIVERSAL FIELD DETECTION
 
-      const title = getField(s, [
+      let title = getField(s, [
         'title',
         'Title',
         'track',
@@ -571,7 +852,7 @@ async function runJob (job, songs, userQuality) {
         'Song'
       ])
 
-      const artist = getField(s, [
+      let artist = getField(s, [
         'artist',
         'Artist',
         'artists',
@@ -599,10 +880,21 @@ async function runJob (job, songs, userQuality) {
       const year = getYear(s)
       const genre = getGenre(s)
 
+      // No artist column at all (common with YouTube-playlist exporters):
+      // try to recover "Artist" / "Song" from a "Artist - Song" style title
+      // before giving up on the row.
+      if (!artist && title) {
+        const guess = splitTitleIntoArtistAndTitle(title)
+        if (guess) {
+          artist = guess.artist
+          title = cleanVideoTitleTags(guess.title)
+          console.log(`No artist column — guessed "${artist}" / "${title}" from the title`)
+        }
+      }
+
       if (!title || !artist) {
         console.log('Skipping row (no title/artist):', s)
         failures.push('Row with no title/artist')
-        job.done++
         continue
       }
 
@@ -610,40 +902,102 @@ async function runJob (job, songs, userQuality) {
       console.log('Searching:', query)
 
       const results = await yts(query)
-      const video = results.videos[0]
-      if (!video) {
+      const candidates = (results.videos || []).slice(0, 3)
+      if (!candidates.length) {
         console.log('No video found for:', query)
         failures.push(`${query} — no YouTube match`)
-        job.done++
         continue
+      }
+
+      // Look up the real recording on iTunes once per track (independent of
+      // which YouTube video we end up using) so we have its 30s preview
+      // clip to audio-check candidates against, and its artwork for later.
+      const itunesHit = await findItunesMatch({ title, artist, album })
+      if (itunesHit && itunesHit.previewUrl) {
+        console.log(`iTunes reference found for "${query}" — will audio-verify`)
+      } else {
+        console.log(`No iTunes preview for "${query}" — downloading unverified`)
       }
 
       // filename ONLY from title, with spaces (no underscores)
       const fileBase = makeFileBaseFromTitle(title)
 
-      // Download to a predictable ASCII name so we always know where the
-      // file landed (yt-dlp sanitizes its own output names), then rename to
-      // the pretty title once it's tagged.
-      const workBase = `track_${trackNumber}`
-      const outputTemplate = `${tempFolder}/${workBase}.%(ext)s`
-      const mp3Path = `${tempFolder}/${workBase}.mp3`
+      // Try candidates in order. A confirmed audio match wins immediately;
+      // with no way to verify, the first candidate is accepted as before
+      // (best effort — unchanged from the original behaviour); a confirmed
+      // MISMATCH moves on to the next candidate instead of keeping a video
+      // we positively know is wrong.
+      let video = null
+      let mp3Path = null
+      let verifyResult = { verified: null, errRate: null }
+      let bestWrongAttempt = null // the least-bad mismatch, kept as a last resort
 
-      // 1) download pure audio
-      await downloadMP3(video.url, outputTemplate, userQuality)
+      for (let attempt = 0; attempt < candidates.length; attempt++) {
+        const candidate = candidates[attempt]
+        const workBase = `track_${trackNumber}_${attempt}`
+        const outputTemplate = `${tempFolder}/${workBase}.%(ext)s`
+        const attemptPath = `${tempFolder}/${workBase}.mp3`
 
-      if (!fs.existsSync(mp3Path)) {
-        console.log('yt-dlp produced no MP3 for:', query)
+        await downloadMP3(candidate.url, outputTemplate, userQuality)
+
+        if (!fs.existsSync(attemptPath)) {
+          console.log('yt-dlp produced no MP3 for:', query, '(candidate', attempt + 1, ')')
+          continue
+        }
+
+        const result = await verifyAudioMatch(
+          attemptPath,
+          itunesHit && itunesHit.previewUrl,
+          tempFolder,
+          workBase
+        )
+
+        if (result.verified === false) {
+          console.log(
+            `Audio check FAILED for "${query}" candidate ${attempt + 1} ` +
+              `(${(result.errRate * 100).toFixed(0)}% different) — trying next result`
+          )
+          if (!bestWrongAttempt || result.errRate < bestWrongAttempt.errRate) {
+            if (bestWrongAttempt) await fs.promises.rm(bestWrongAttempt.path, { force: true })
+            bestWrongAttempt = { path: attemptPath, video: candidate, errRate: result.errRate }
+          } else {
+            await fs.promises.rm(attemptPath, { force: true })
+          }
+          continue
+        }
+
+        // verified true, or null (unverifiable) — accept this candidate
+        video = candidate
+        mp3Path = attemptPath
+        verifyResult = result
+        if (bestWrongAttempt) await fs.promises.rm(bestWrongAttempt.path, { force: true })
+        break
+      }
+
+      if (!video && bestWrongAttempt) {
+        // every candidate failed verification — keep the closest one rather
+        // than drop the track entirely, but flag it loudly so it's obvious
+        // which tracks to double-check before trusting the batch
+        video = bestWrongAttempt.video
+        mp3Path = bestWrongAttempt.path
+        verifyResult = { verified: false, errRate: bestWrongAttempt.errRate }
+      }
+
+      if (!video || !mp3Path) {
+        console.log('No usable MP3 for:', query)
         failures.push(`${query} — no MP3 produced`)
-        job.done++
         continue
       }
 
+      if (verifyResult.verified === false) {
+        failures.push(
+          `${query} — ⚠ possible wrong audio (${(verifyResult.errRate * 100).toFixed(0)}% ` +
+            'different from the official preview) — please double-check this one'
+        )
+      }
+
       // 2) fetch nice square album art (movie/album style)
-      const coverPath = await fetchAlbumArt(
-        { title, artist, album, video },
-        tempFolder,
-        workBase
-      )
+      const coverPath = await fetchAlbumArt(itunesHit, video, tempFolder, fileBase)
 
       // 3) apply metadata from CSV + embed cover
       try {
@@ -666,7 +1020,16 @@ async function runJob (job, songs, userQuality) {
         tempFolder,
         fileBase
       )
-      console.log('Tagged & Downloaded:', finalPath)
+      job.artistByFile[path.basename(finalPath)] = artist
+      job.albumByFile[path.basename(finalPath)] = album
+
+      if (job.destDir) {
+        const savedPath = await saveTrackToDestDir(job.destDir, finalPath, artist, album)
+        job.savedPaths.push(savedPath)
+        console.log('Tagged & Saved:', savedPath)
+      } else {
+        console.log('Tagged & Downloaded:', finalPath)
+      }
     } catch (err) {
       console.log('Error downloading:', err.stderr || err.message || err)
       failures.push(describeRowFailure(s, err))
@@ -675,8 +1038,34 @@ async function runJob (job, songs, userQuality) {
     }
   }
 
+  await finishJob(job, songs.length)
+}
+
+// Shared completion logic for both the CSV batch job and the single-track
+// direct-download job: either the files were already streamed straight to
+// the user's chosen destination folder track-by-track (nothing left to do
+// but report success), or they're sitting in the temp folder waiting to be
+// zipped up for the browser to download, same as before destDir existed.
+async function finishJob (job, totalCount) {
+  if (job.destDir) {
+    await fs.promises.rm(job.tempFolder, { recursive: true, force: true }).catch(() => {})
+
+    if (!job.savedPaths.length) {
+      failJob(job, 'No songs could be downloaded.')
+      return
+    }
+
+    job.status = 'ready'
+    job.expiry = setTimeout(() => removeJob(job).catch(() => {}), JOB_TTL_MS)
+    console.log(
+      `Saved ${job.savedPaths.length} of ${totalCount} track(s) to ${job.destDir}` +
+        (job.failures.length ? ` (${job.failures.length} failed)` : '')
+    )
+    return
+  }
+
   const mp3s = fs
-    .readdirSync(tempFolder)
+    .readdirSync(job.tempFolder)
     .filter((f) => f.toLowerCase().endsWith('.mp3'))
 
   if (!mp3s.length) {
@@ -687,11 +1076,11 @@ async function runJob (job, songs, userQuality) {
   // Re-check with the real sizes now that the MP3s exist: the ZIP the browser
   // saves is about the size of the audio inside it.
   const zipBytes = mp3s.reduce(
-    (sum, name) => sum + fs.statSync(path.join(tempFolder, name)).size,
+    (sum, name) => sum + fs.statSync(path.join(job.tempFolder, name)).size,
     0
   )
   const neededNow = zipBytes * (PEAK_COPIES - 1)
-  const freeNow = await freeSpace('.')
+  const freeNow = await freeSpace(WORK_DIR)
 
   if (freeNow < neededNow) {
     failJob(
@@ -713,8 +1102,8 @@ async function runJob (job, songs, userQuality) {
   }, JOB_TTL_MS)
 
   console.log(
-    `Ready: ${mp3s.length} of ${songs.length} tracks, ${formatBytes(zipBytes)}` +
-      (failures.length ? ` (${failures.length} failed)` : '')
+    `Ready: ${mp3s.length} of ${totalCount} tracks, ${formatBytes(zipBytes)}` +
+      (job.failures.length ? ` (${job.failures.length} failed)` : '')
   )
 }
 
@@ -743,9 +1132,13 @@ app.get('/download/:id', (req, res) => {
   zip.on('error', (err) => console.log('ZIP error:', err))
   zip.pipe(res)
 
-  // add the MP3s by name so a leftover cover JPG can't sneak into the ZIP
+  // add the MP3s by name, grouped into an Artist/Album folder so the ZIP
+  // comes out pre-organized; a leftover cover JPG can't sneak in since we
+  // only ever add files from job.mp3s
   for (const name of job.mp3s) {
-    zip.file(path.join(job.tempFolder, name), { name })
+    const artistFolder = makeArtistFolderName(job.artistByFile[name])
+    const albumFolder = makeAlbumFolderName(job.albumByFile[name])
+    zip.file(path.join(job.tempFolder, name), { name: `${artistFolder}/${albumFolder}/${name}` })
   }
 
   // only remove the temp files once the ZIP has actually been streamed out
@@ -763,9 +1156,267 @@ app.get('/download/:id', (req, res) => {
   zip.finalize()
 })
 
+// ---- Direct downloader ---------------------------------------------------
+// Paste a single YouTube link, get an MP3 back — no search, no iTunes
+// lookup, no audio verification. Deliberately the "I know exactly what I
+// want, just grab it" shortcut, as opposed to the CSV playlist pipeline.
+app.post('/direct-download', (req, res) => {
+  const { url, quality, destDir } = req.body || {}
+
+  if (!url || !/^https?:\/\/(www\.|music\.)?(youtube\.com|youtu\.be)\//i.test(String(url))) {
+    return res.status(400).json({ error: 'Please paste a YouTube video link.' })
+  }
+
+  const job = {
+    id: String(Date.now()),
+    status: 'running',
+    total: 1,
+    done: 0,
+    mp3s: [],
+    artistByFile: {},
+    albumByFile: {},
+    zipBytes: 0,
+    failures: [],
+    error: null,
+    tempFolder: path.join(WORK_DIR, 'mp3s_' + Date.now()),
+    expiry: null,
+    paused: false,
+    destDir: (destDir || '').trim() || null,
+    savedPaths: []
+  }
+  jobs.set(job.id, job)
+  fs.mkdirSync(job.tempFolder)
+
+  res.json({ jobId: job.id })
+
+  runDirectDownload(job, String(url).trim(), quality || '0').catch((err) => {
+    failJob(job, 'Unexpected error: ' + (err.message || err))
+  })
+})
+
+async function runDirectDownload (job, url, userQuality) {
+  await ytDlpReady
+
+  try {
+    console.log('Direct download:', url)
+
+    let info
+    try {
+      info = await youtubedl(url, {
+        dumpSingleJson: true,
+        noPlaylist: true,
+        skipDownload: true,
+        ffmpegLocation: FFMPEG_PATH
+      })
+    } catch (err) {
+      failJob(job, 'Could not read that link: ' + (err.stderr || err.message || err))
+      return
+    }
+
+    // YouTube Music uploads sometimes carry real track/artist/album tags.
+    // Plain videos don't, and their titles are usually "Artist - Song" —
+    // split that out so the title tag isn't a redundant "Artist - Artist -
+    // Song", and clean up the usual "(Official Video)"/"[Lyrics]" noise.
+    let title = info.track || info.title || 'Untitled'
+    let artist = info.artist || info.uploader || info.channel || 'Unknown Artist'
+    const album = info.album || ''
+
+    if (!info.track) {
+      const split = splitTitleIntoArtistAndTitle(title)
+      // Only trust the split when its artist half roughly matches the
+      // channel/uploader we already have — guards against videos whose
+      // title just happens to contain a hyphen for unrelated reasons
+      // (e.g. "How X Almost Went Bankrupt - The Full Story").
+      const looksLikeSameArtist = split && artist &&
+        split.artist.toLowerCase().includes(artist.toLowerCase().slice(0, 6))
+      if (split && (!info.uploader && !info.channel || looksLikeSameArtist)) {
+        title = split.title
+        artist = split.artist
+      }
+    }
+    title = cleanVideoTitleTags(title)
+
+    const fileBase = makeFileBaseFromTitle(title)
+    const workBase = 'track_1'
+    const outputTemplate = `${job.tempFolder}/${workBase}.%(ext)s`
+    const mp3Path = `${job.tempFolder}/${workBase}.mp3`
+
+    await downloadMP3(url, outputTemplate, userQuality)
+
+    if (!fs.existsSync(mp3Path)) {
+      failJob(job, 'yt-dlp produced no MP3 for that link.')
+      return
+    }
+
+    // cover art from the video thumbnail only — no iTunes lookup, by design
+    const coverPath = await fetchThumbnailCover(
+      [
+        info.id ? `https://i.ytimg.com/vi/${info.id}/maxresdefault.jpg` : null,
+        info.thumbnail
+      ],
+      job.tempFolder,
+      workBase
+    )
+
+    try {
+      await applyMetadataAndCover(mp3Path, coverPath, { title, artist, album })
+    } catch (tagErr) {
+      console.log('Tagging / cover error (keeping audio anyway):', tagErr)
+    }
+
+    let finalPath = await renameToUniqueTitle(mp3Path, job.tempFolder, fileBase)
+    job.artistByFile[path.basename(finalPath)] = artist
+    job.albumByFile[path.basename(finalPath)] = album
+
+    if (job.destDir) {
+      finalPath = await saveTrackToDestDir(job.destDir, finalPath, artist, album)
+      job.savedPaths.push(finalPath)
+    }
+
+    job.done = 1
+    console.log('Direct download done:', finalPath)
+    await finishJob(job, 1)
+  } catch (err) {
+    failJob(job, 'Unexpected error: ' + (err.message || err))
+  }
+}
+
+// ---- Playlist link -> CSV ------------------------------------------------
+// Paste a Spotify or YouTube playlist link and get back a CSV in the same
+// shape the rest of the app already understands (Title, Artist, Album),
+// either to save locally or to feed straight into the normal CSV pipeline.
+function csvEscape (value) {
+  const s = String(value == null ? '' : value)
+  if (/[",\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"'
+  return s
+}
+
+function rowsToCsv (rows) {
+  const header = 'Title,Artist,Album'
+  const lines = rows.map((r) =>
+    [csvEscape(r.title), csvEscape(r.artist), csvEscape(r.album || '')].join(',')
+  )
+  return [header, ...lines].join('\r\n') + '\r\n'
+}
+
+// Spotify's playlist page requires login, but the public *embed* widget
+// (used to show a playlist preview on other sites) doesn't, and ships the
+// full track list as JSON in the page — no API key needed. The widget is
+// capped at the first 50 tracks; longer playlists need a dedicated exporter.
+async function buildCsvFromSpotify (url) {
+  const m = url.match(/playlist\/([a-zA-Z0-9]+)/)
+  if (!m) throw new Error('Could not find a playlist id in that Spotify link.')
+
+  const embedUrl = `https://open.spotify.com/embed/playlist/${m[1]}`
+  const res = await fetch(embedUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } })
+  if (!res.ok) throw new Error('Could not reach Spotify for that playlist (is it public?).')
+
+  const html = await res.text()
+  const match = html.match(/<script id="__NEXT_DATA__"[^>]*>(.*?)<\/script>/s)
+  if (!match) throw new Error('Could not read that Spotify playlist (the page layout may have changed).')
+
+  let data
+  try {
+    data = JSON.parse(match[1])
+  } catch (err) {
+    throw new Error('Could not parse that Spotify playlist page.')
+  }
+
+  const entity = data?.props?.pageProps?.state?.data?.entity
+  const trackList = entity?.trackList
+  if (!trackList || !trackList.length) {
+    throw new Error('That Spotify playlist looks empty, private, or unavailable.')
+  }
+
+  const rows = trackList
+    .filter((t) => t.entityType === 'track')
+    .map((t) => ({
+      title: t.title || 'Untitled',
+      artist: String(t.subtitle || '').replace(/\u00a0/g, ' '),
+      album: ''
+    }))
+
+  const note = trackList.length >= 50
+    ? "Spotify's public embed only exposes the first 50 tracks of a playlist — for longer playlists, export with a tool like chosic.com and upload that CSV instead."
+    : ''
+
+  return { csv: rowsToCsv(rows), name: entity.name || 'playlist', count: rows.length, note }
+}
+
+// YouTube playlists: yt-dlp can list them without downloading anything.
+// Flat mode doesn't give a separate artist field, but our CSV pipeline
+// already recovers "Artist - Title" from the raw title for exactly this
+// case (the same logic that handles YouTube-exported playlist CSVs).
+async function buildCsvFromYoutubePlaylist (url) {
+  let info
+  try {
+    info = await youtubedl(url, {
+      flatPlaylist: true,
+      dumpSingleJson: true,
+      skipDownload: true,
+      ffmpegLocation: FFMPEG_PATH
+    })
+  } catch (err) {
+    throw new Error('Could not read that YouTube playlist: ' + (err.stderr || err.message || err))
+  }
+
+  const entries = (info.entries || []).filter(Boolean)
+  if (!entries.length) throw new Error('That YouTube playlist looks empty, private, or unavailable.')
+
+  const rows = entries.map((e) => ({
+    title: e.title || 'Untitled',
+    // Deliberately leave artist blank rather than trust the channel name
+    // (often a handle like "BANGTANTV" or "42 dugg Music", not the real
+    // artist) — the existing CSV pipeline already recovers "Artist - Title"
+    // out of a raw video title plus verifies the match against iTunes,
+    // which is more reliable than a guessed channel name.
+    artist: '',
+    album: ''
+  }))
+
+  return { csv: rowsToCsv(rows), name: info.title || 'playlist', count: rows.length, note: '' }
+}
+
+async function buildPlaylistCsv (url) {
+  if (/open\.spotify\.com\/playlist\//i.test(url)) return buildCsvFromSpotify(url)
+  if (/(youtube\.com\/playlist|[?&]list=)/i.test(url)) return buildCsvFromYoutubePlaylist(url)
+  throw new Error("That doesn't look like a Spotify or YouTube playlist link.")
+}
+
+app.post('/playlist-to-csv', async (req, res) => {
+  const { url } = req.body || {}
+  if (!url) return res.status(400).json({ error: 'Please paste a playlist link.' })
+
+  try {
+    const result = await buildPlaylistCsv(String(url).trim())
+    res.json(result)
+  } catch (err) {
+    console.log('playlist-to-csv error:', err.message || err)
+    res.status(400).json({ error: err.message || String(err) })
+  }
+})
+
 if (require.main === module) {
   const port = process.env.PORT || 3000
   app.listen(port, () => console.log(`Server running at http://localhost:${port}`))
 }
 
-module.exports = { app, fetchAlbumArt, itunesResultMatches, splitArtists, looseText }
+module.exports = {
+  app,
+  killAllChildren,
+  fetchAlbumArt,
+  findItunesMatch,
+  itunesResultMatches,
+  splitArtists,
+  looseText,
+  splitTitleIntoArtistAndTitle,
+  cleanVideoTitleTags,
+  makeArtistFolderName,
+  makeAlbumFolderName,
+  getMainArtist,
+  normalizeKey,
+  getField,
+  fingerprintAudio,
+  compareFingerprints,
+  verifyAudioMatch
+}
