@@ -7,3 +7,10 @@ uploads/
 
 # Temporary mp3 output folders (mp3s_<timestamp>)
 mp3s_*/
+
+# electron-builder output (installer + unpacked app)
+dist/
+
+# bundled ffmpeg binary — too large for git; see README for how to fetch it
+# before running `npm run dist`
+bin/
